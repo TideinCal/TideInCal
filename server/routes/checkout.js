@@ -1,9 +1,20 @@
 import { Router } from 'express';
+import fs from 'fs';
+import path from 'path';
 import Stripe from 'stripe';
 import { z } from 'zod';
 import csurf from 'csurf';
 import { attachUser, requireAuth } from '../auth/index.js';
 import { getDatabase } from '../db/index.js';
+import {
+  attributionToStripeMetadata,
+  normalizeIsTest,
+  readAttributionFromRequest,
+  reconcileUserAcquisition,
+  sanitizeAcquisitionRecord,
+  UNKNOWN,
+} from '../attribution/index.js';
+import { checkoutSessionDedupeKey, productTypeFromCheckout, recordFunnelEvent } from '../funnel/index.js';
 
 const router = Router();
 const stripe = new Stripe(process.env.STRIPE_SECRET_KEY);
@@ -27,12 +38,81 @@ export function getProCouponSessionOptions(plan, useProOffer, envCoupon) {
   };
 }
 
+/**
+ * Station metadata for Pro checkout: real pre-checkout station when provided, else unknown.
+ * Never invents a location. Exported for tests.
+ */
+export function resolveProStationMetadata({ stationID, stationTitle, country, stationLat, stationLng } = {}) {
+  const hasReal =
+    typeof stationID === 'string' &&
+    stationID.trim() !== '' &&
+    typeof stationTitle === 'string' &&
+    stationTitle.trim() !== '' &&
+    typeof country === 'string' &&
+    country.trim() !== '';
+
+  if (!hasReal) {
+    return {
+      stationID: UNKNOWN,
+      stationTitle: UNKNOWN,
+      country: UNKNOWN,
+    };
+  }
+
+  const meta = {
+    stationID: stationID.trim(),
+    stationTitle: stationTitle.trim(),
+    country: country.trim(),
+  };
+  if (typeof stationLat === 'number') meta.stationLat = String(stationLat);
+  if (typeof stationLng === 'number') meta.stationLng = String(stationLng);
+  return meta;
+}
+
+const stationCache = new Map();
+
+export function resolveSupportedStation(country, stationID) {
+  if (!['usa', 'canada'].includes(country)) return null;
+  if (!stationCache.has(country)) {
+    const filePath = path.join(process.cwd(), 'data', `${country}_stations.json`);
+    try {
+      stationCache.set(country, JSON.parse(fs.readFileSync(filePath, 'utf-8')));
+    } catch (_) {
+      stationCache.set(country, []);
+    }
+  }
+  return stationCache.get(country).find((station) => String(station.id) === String(stationID)) || null;
+}
+
+/**
+ * Build Stripe Checkout metadata attribution + is_test fields. Exported for tests.
+ */
+export function buildCheckoutAttributionMetadata(acquisition, isTest) {
+  return attributionToStripeMetadata(acquisition, isTest);
+}
+
+export async function recordCheckoutStarted({ db, user, validated, session }) {
+  if (!session?.id || !user?.acquisition?.journeyId) {
+    return { recorded: false, reason: 'checkout_not_created_or_unattributed' };
+  }
+  return recordFunnelEvent({
+    db,
+    eventName: 'checkout_started',
+    acquisition: user.acquisition,
+    productType: productTypeFromCheckout(validated),
+    stationCountry: validated?.country,
+    userId: user._id,
+    isTest: user.isTest,
+    dedupeKey: checkoutSessionDedupeKey(session.id),
+  });
+}
+
 // Validation schema for plan-based checkout (useProOffer can be boolean or string 'true' from JSON)
-const checkoutSchema = z.object({
+export const checkoutSchema = z.object({
   plan: z.enum(['single', 'unlimited']),
   stationID: z.string().min(1).optional(),
   stationTitle: z.string().min(1).optional(),
-  country: z.string().min(1).optional(),
+  country: z.enum(['usa', 'canada']).optional(),
   stationLat: z.number().optional(),
   stationLng: z.number().optional(),
   useProOffer: z.optional(
@@ -40,19 +120,13 @@ const checkoutSchema = z.object({
   ),
   includeMoon: z.boolean().optional().default(false),
   includeGoldenHour: z.boolean().optional().default(false),
-  goldenOnly: z.boolean().optional().default(false),
-  goldenLat: z.number().optional(),
-  goldenLng: z.number().optional(),
-  goldenLocationName: z.string().optional(),
+  goldenOnly: z.never().optional(),
   userTimezone: z.string().optional()
 }).refine((data) => {
   if (data.plan === 'unlimited') return true;
-  if (data.goldenOnly) {
-    return typeof data.goldenLat === 'number' && typeof data.goldenLng === 'number' && data.goldenLocationName != null && data.goldenLocationName !== '';
-  }
   return !!(data.stationID && data.stationTitle && data.country);
 }, {
-  message: "For single plan: either stationID/stationTitle/country (tide), or goldenOnly with goldenLat/goldenLng/goldenLocationName"
+  message: 'A tide station is required for a single download'
 });
 
 // Apply middleware
@@ -63,19 +137,46 @@ router.use(requireAuth);
 router.post('/session', csrfProtection, async (req, res) => {
   try {
     const validated = checkoutSchema.parse(req.body);
-    const { plan, stationID, stationTitle, country, stationLat, stationLng, useProOffer, includeMoon, includeGoldenHour, goldenOnly, goldenLat, goldenLng, goldenLocationName, userTimezone } = validated;
+    let { plan, stationID, stationTitle, country, stationLat, stationLng, useProOffer, includeMoon, includeGoldenHour, userTimezone } = validated;
+    if (plan === 'single') {
+      const station = resolveSupportedStation(country, stationID);
+      if (!station) {
+        return res.status(400).json({ error: 'A supported tide station is required for Golden Hour and tide downloads.' });
+      }
+      stationTitle = station.name;
+      stationLat = station.lat ?? station.latitude ?? station.Latitude;
+      stationLng = station.lon ?? station.lng ?? station.longitude ?? station.Longitude;
+    }
     
     const db = getDatabase();
     const { ObjectId } = await import('mongodb');
-    const user = await db.collection('users').findOne({ _id: new ObjectId(req.user._id) });
+    let user = await db.collection('users').findOne({ _id: new ObjectId(req.user._id) });
+
+    // Reconcile valid current cookie attribution before Checkout (preserve first touch)
+    const cookieAttribution = sanitizeAcquisitionRecord(readAttributionFromRequest(req));
+    if (cookieAttribution) {
+      const nextAcquisition = reconcileUserAcquisition(user?.acquisition, cookieAttribution);
+      if (nextAcquisition) {
+        await db.collection('users').updateOne(
+          { _id: new ObjectId(req.user._id) },
+          { $set: { acquisition: nextAcquisition, updatedAt: new Date() } }
+        );
+        user = { ...user, acquisition: nextAcquisition };
+      }
+    }
     
     // Check if user has active subscription
     const hasActiveSubscription = user?.subscriptionStatus === 'active' && 
                                    user?.subscriptionCurrentPeriodEnd && 
                                    new Date(user.subscriptionCurrentPeriodEnd) > new Date();
     
-    // If user has active subscription and is requesting single station (tide), allow free generation
-    if (hasActiveSubscription && plan === 'single' && !goldenOnly) {
+    // Block double-charge: active subscribers should not be able to purchase again
+    if (hasActiveSubscription && plan === 'unlimited') {
+      return res.status(400).json({ 
+        error: 'You already have an active Pro subscription.' 
+      });
+    }
+    if (hasActiveSubscription && plan === 'single') {
       return res.status(400).json({ 
         error: 'You have an active subscription. Please use the dashboard to generate files for free.' 
       });
@@ -89,12 +190,17 @@ router.post('/session', csrfProtection, async (req, res) => {
 
     let sessionMode = 'payment';
     const lineItems = [];
+    const attributionMeta = buildCheckoutAttributionMetadata(
+      user?.acquisition,
+      normalizeIsTest(user?.isTest)
+    );
     const metadata = {
       plan: plan === 'unlimited' ? 'subscription' : 'single',
       userId: req.user._id.toString(),
       includeMoon: includeMoon === true,
       includeGoldenHour: includeGoldenHour === true,
-      userTimezone: (userTimezone && String(userTimezone).trim()) || (req.body.userTimezone && String(req.body.userTimezone).trim()) || ''
+      userTimezone: (userTimezone && String(userTimezone).trim()) || (req.body.userTimezone && String(req.body.userTimezone).trim()) || '',
+      ...attributionMeta,
     };
 
     if (plan === 'unlimited') {
@@ -102,39 +208,29 @@ router.post('/session', csrfProtection, async (req, res) => {
       const priceId = process.env.STRIPE_PRICE_UNLIMITED;
       if (!priceId) throw new Error('Missing Stripe price configuration for unlimited plan');
       lineItems.push({ price: priceId, quantity: 1 });
+      Object.assign(
+        metadata,
+        resolveProStationMetadata({ stationID, stationTitle, country, stationLat, stationLng })
+      );
     } else {
-      // plan === 'single': (a) tide only, (b) golden only, (c) tide + golden
-      if (goldenOnly) {
-        const priceId = process.env.STRIPE_PRICE_GOLDEN || process.env.STRIPE_GOLDEN_HOUR;
-        if (!priceId) throw new Error('Missing Stripe price configuration for Golden Hour (STRIPE_PRICE_GOLDEN or STRIPE_GOLDEN_HOUR)');
-        lineItems.push({ price: priceId, quantity: 1 });
-        metadata.productType = 'golden';
-        metadata.goldenLat = String(goldenLat);
-        metadata.goldenLng = String(goldenLng);
-        metadata.goldenLocationName = goldenLocationName || 'Location';
-      } else {
-        const tidePriceId = process.env.STRIPE_PRICE_SINGLE;
-        if (!tidePriceId) throw new Error('Missing Stripe price configuration for single plan');
-        lineItems.push({ price: tidePriceId, quantity: 1 });
-        metadata.stationID = stationID;
-        metadata.stationTitle = stationTitle;
-        metadata.country = country;
-        if (typeof stationLat === 'number') metadata.stationLat = String(stationLat);
-        if (typeof stationLng === 'number') metadata.stationLng = String(stationLng);
+      const tidePriceId = process.env.STRIPE_PRICE_SINGLE;
+      if (!tidePriceId) throw new Error('Missing Stripe price configuration for single plan');
+      lineItems.push({ price: tidePriceId, quantity: 1 });
+      metadata.stationID = stationID;
+      metadata.stationTitle = stationTitle;
+      metadata.country = country;
+      if (typeof stationLat === 'number') metadata.stationLat = String(stationLat);
+      if (typeof stationLng === 'number') metadata.stationLng = String(stationLng);
 
-        if (includeGoldenHour) {
-          const goldenPriceId = process.env.STRIPE_PRICE_GOLDEN || process.env.STRIPE_GOLDEN_HOUR;
-          if (!goldenPriceId) throw new Error('Missing Stripe price configuration for Golden Hour (STRIPE_PRICE_GOLDEN or STRIPE_GOLDEN_HOUR)');
-          lineItems.push({ price: goldenPriceId, quantity: 1 });
-          metadata.productType = 'tide_and_golden';
-          const glat = validated.goldenLat ?? req.body.goldenLat;
-          const glng = validated.goldenLng ?? req.body.goldenLng;
-          metadata.goldenLat = glat != null ? String(glat) : '';
-          metadata.goldenLng = glng != null ? String(glng) : '';
-          metadata.goldenLocationName = (validated.goldenLocationName ?? req.body.goldenLocationName ?? stationTitle ?? 'Location') || 'Location';
-        } else {
-          metadata.productType = 'tide';
-        }
+      if (includeGoldenHour) {
+        const goldenPriceId = process.env.STRIPE_PRICE_GOLDEN || process.env.STRIPE_GOLDEN_HOUR;
+        if (!goldenPriceId) throw new Error('Missing Stripe price configuration for Golden Hour (STRIPE_PRICE_GOLDEN or STRIPE_GOLDEN_HOUR)');
+        lineItems.push({ price: goldenPriceId, quantity: 1 });
+        metadata.productType = 'tide_and_golden';
+        // New Golden Hour files always derive coordinates and label from this station.
+        metadata.goldenLocationSource = 'station';
+      } else {
+        metadata.productType = 'tide';
       }
     }
 
@@ -175,6 +271,14 @@ router.post('/session', csrfProtection, async (req, res) => {
     }
 
     const session = await stripe.checkout.sessions.create(sessionConfig);
+
+    if (user?.acquisition?.journeyId) {
+      try {
+        await recordCheckoutStarted({ db, user, validated, session });
+      } catch (eventError) {
+        console.warn('[funnel] checkout event not recorded:', eventError?.message || eventError);
+      }
+    }
     
     res.json({ url: session.url });
   } catch (error) {
@@ -352,6 +456,38 @@ router.get('/verify', async (req, res) => {
   } catch (error) {
     console.error('[verify] Checkout verification error:', error);
     res.status(500).json({ ok: false, error: 'Internal server error' });
+  }
+});
+
+// POST /api/checkout/portal - Create a Stripe Customer Portal session for subscription management
+router.post('/portal', csrfProtection, async (req, res) => {
+  try {
+    const db = getDatabase();
+    const { ObjectId } = await import('mongodb');
+    const user = await db.collection('users').findOne({ _id: new ObjectId(req.user._id) });
+
+    let customerId = user?.stripeCustomerId;
+    if (customerId && typeof customerId === 'object') {
+      customerId = customerId.id || customerId.customer || null;
+    }
+    if (!customerId || typeof customerId !== 'string' || !customerId.startsWith('cus_')) {
+      return res.status(400).json({ error: 'No Stripe customer found for this account.' });
+    }
+
+    const appUrl = process.env.APP_URL?.trim();
+    if (!appUrl) {
+      return res.status(503).json({ error: 'Portal is not fully configured.' });
+    }
+
+    const session = await stripe.billingPortal.sessions.create({
+      customer: customerId,
+      return_url: `${appUrl}/account`
+    });
+
+    res.json({ url: session.url });
+  } catch (error) {
+    console.error('[portal] Billing portal error:', error?.message ?? error);
+    res.status(500).json({ error: 'Unable to open subscription management.' });
   }
 });
 

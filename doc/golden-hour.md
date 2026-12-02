@@ -1,5 +1,42 @@
 # Golden Hour Product and UX Specification
 
+## Current policy — 2026-12-01
+
+This section supersedes every conflicting requirement below. Golden Hour is no
+longer a standalone product or arbitrary-location Pro feature. New Golden Hour
+creation is available only as an optional add-on to a supported tide station:
+
+- Single-station customers may purchase the existing Golden Hour add-on at the
+  existing price.
+- Pro customers may include Golden Hour at no additional charge when generating
+  a supported station calendar.
+- Search and current-location tools only help locate a supported station; they
+  do not create a calendar or select a station automatically.
+- New checkout requests without a tide station, and new arbitrary-location Pro
+  generation requests, are rejected server-side.
+- Historical standalone Golden Hour purchases remain downloadable through their
+  purchase regeneration endpoint. Previously recorded Pro standalone history
+  remains regenerable for its recorded location; it cannot create a new one.
+
+### Calendar timing standard
+
+Timed tide and Golden Hour ICS fields (`DTSTAMP`, `DTSTART`, and `DTEND`) are
+absolute UTC instants with `Z`. Golden Hour day iteration uses the station
+coordinates to resolve the IANA timezone and processes each station-local
+calendar day separately, including that date's daylight-saving rule. Calendar
+applications display those instants in their configured timezone.
+
+Existing imported calendars are not modified. Customers affected by an earlier
+file should regenerate and import the replacement calendar, then remove the old
+calendar or its duplicate events from their calendar application.
+
+## Archived pre-2026-12-01 specification — non-normative
+
+The remaining text is retained only as historical product context. In
+particular, its standalone purchase, searched/current-location calendar, and
+arbitrary-location Pro requirements are retired and must not be implemented or
+used for acceptance.
+
 ## Scope
 
 This update is for Golden Hour only.

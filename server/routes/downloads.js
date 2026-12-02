@@ -6,9 +6,38 @@ import { attachUser, requireAuth } from '../auth/index.js';
 import { generateICS, mergeTideAndGoldenHourICS } from '../ics/index.js';
 import { generateMoonCalendar, addCalendarYear } from '../ics/moonCalendar.js';
 import { generateGoldenHourICS } from '../ics/goldenHour.js';
+import { find as findTimezone } from 'geo-tz';
 import { z } from 'zod';
 import Stripe from 'stripe';
 import csurf from 'csurf';
+import { hasProSubscriptionFullyRefundedPurchase, purchaseNotFullyRefundedFilter } from '../services/refund/purchaseRefundHelpers.js';
+
+/**
+ * Derive IANA timezone from latitude/longitude using geo-tz.
+ * Returns the first match or null on failure.
+ */
+function timezoneFromCoords(lat, lng) {
+  try {
+    const results = findTimezone(Number(lat), Number(lng));
+    if (results && results.length > 0) return results[0];
+  } catch (_) {}
+  return null;
+}
+
+/**
+ * Persist the resolved timezone on the user record so it can be reused
+ * by location-independent features like the moon calendar.
+ */
+async function storeTimezoneOnUser(db, userId, timezone) {
+  if (!timezone || timezone === 'UTC') return;
+  try {
+    const { ObjectId } = await import('mongodb');
+    await db.collection('users').updateOne(
+      { _id: new ObjectId(userId) },
+      { $set: { lastKnownTimezone: timezone } }
+    );
+  } catch (_) {}
+}
 
 const router = Router();
 const stripe = new Stripe(process.env.STRIPE_SECRET_KEY);
@@ -38,6 +67,17 @@ function resolveStationTitle(country, stationID) {
   if (!stations) return null;
   const match = stations.find((station) => String(station.id) === String(stationID));
   return match?.name || null;
+}
+
+function resolveStationCoords(country, stationID) {
+  const stations = getStationsForCountry(country);
+  if (!stations) return null;
+  const match = stations.find((station) => String(station.id) === String(stationID));
+  if (!match) return null;
+  const lat = match.lat || match.latitude || match.Latitude;
+  const lon = match.lon || match.lng || match.longitude || match.Longitude;
+  if (typeof lat === 'number' && typeof lon === 'number') return { lat, lon };
+  return null;
 }
 
 // Apply middleware
@@ -90,6 +130,13 @@ router.post('/regenerate/:purchaseId', csrfProtection, async (req, res) => {
     if (!purchase) {
       return res.status(404).json({ error: 'Purchase not found or access denied' });
     }
+
+    if (purchase.fullyRefundedAt) {
+      return res.status(403).json({
+        error: 'Access revoked',
+        message: 'This purchase was fully refunded. Access is no longer available.'
+      });
+    }
     
     // Check if purchase is expired
     const now = new Date();
@@ -122,12 +169,23 @@ router.post('/regenerate/:purchaseId', csrfProtection, async (req, res) => {
     const userTimezone = params.userTimezone || 'UTC';
     const includeGolden = params.includeGoldenHour === true;
     let goldenParams = null;
-    if (includeGolden && params.goldenLat != null && params.goldenLng != null) {
+    if (includeGolden && params.goldenLocationSource === 'station') {
+      const stationCoords = resolveStationCoords(params.country, params.stationId);
+      if (!stationCoords) {
+        return res.status(500).json({ error: 'Station coordinates are unavailable for this Golden Hour add-on' });
+      }
+      goldenParams = {
+        lat: stationCoords.lat,
+        lng: stationCoords.lon,
+        locationName: params.stationTitle || 'Tide Station',
+        timezone: timezoneFromCoords(stationCoords.lat, stationCoords.lon) || 'UTC'
+      };
+    } else if (includeGolden && params.goldenLat != null && params.goldenLng != null) {
       goldenParams = {
         lat: params.goldenLat,
         lng: params.goldenLng,
         locationName: params.goldenLocationName || params.stationTitle || 'Location',
-        userTimezone
+        timezone: timezoneFromCoords(params.goldenLat, params.goldenLng) || userTimezone
       };
     }
     // Legacy: bundled Golden Hour was a separate purchase; find sibling to get coords
@@ -143,11 +201,18 @@ router.post('/regenerate/:purchaseId', csrfProtection, async (req, res) => {
           lat: r.lat,
           lng: r.lng,
           locationName: r.locationName || params.stationTitle || 'Location',
-          userTimezone: r.userTimezone || userTimezone
+          timezone: timezoneFromCoords(r.lat, r.lng) || r.userTimezone || userTimezone
         };
       }
     }
     
+    // Store timezone from station coordinates if available
+    const regenCoords = resolveStationCoords(params.country, params.stationId);
+    const regenTz = regenCoords ? timezoneFromCoords(regenCoords.lat, regenCoords.lon) : null;
+    // Tide boundaries require the station timezone; UTC is the safe fallback when station coordinates are unavailable.
+    const stationTimezone = regenTz || 'UTC';
+    if (regenTz) storeTimezoneOnUser(db, req.user._id, regenTz);
+
     // Generate ICS content on-demand
     console.log('[downloads] Regenerating ICS for purchase:', purchaseId, includeGolden ? '(tide + Golden Hour)' : '');
     const tideIcs = await generateICS({
@@ -155,6 +220,7 @@ router.post('/regenerate/:purchaseId', csrfProtection, async (req, res) => {
       title: params.stationTitle,
       country: params.country,
       userTimezone,
+      stationTimezone,
       feet: params.feet || false
     });
     
@@ -173,10 +239,10 @@ router.post('/regenerate/:purchaseId', csrfProtection, async (req, res) => {
         locationName: goldenParams.locationName,
         startDate,
         endDate,
-        timezone: goldenParams.userTimezone
+        timezone: goldenParams.timezone
       });
       const calendarName = `Tide + Golden Hour - ${params.stationTitle}`;
-      icsContent = mergeTideAndGoldenHourICS(tideIcs, goldenIcs, calendarName, goldenParams.userTimezone);
+      icsContent = mergeTideAndGoldenHourICS(tideIcs, goldenIcs, calendarName, goldenParams.timezone);
     }
     
     // Stream file directly in response
@@ -228,7 +294,8 @@ router.post('/generate', csrfProtection, async (req, res) => {
       const subscriptionPurchase = await db.collection('purchases').findOne({
         userId: new ObjectId(req.user._id),
         product: 'subscription',
-        subscriptionStatus: 'active'
+        subscriptionStatus: 'active',
+        $and: [purchaseNotFullyRefundedFilter]
       }, {
         sort: { createdAt: -1 } // Get most recent
       });
@@ -245,6 +312,16 @@ router.post('/generate', csrfProtection, async (req, res) => {
             console.log('[downloads] Subscription period is valid until:', periodEnd);
           }
         }
+      }
+    }
+
+    if (subscriptionId) {
+      const proRefunded = await hasProSubscriptionFullyRefundedPurchase(req.user._id, subscriptionId);
+      if (proRefunded) {
+        return res.status(403).json({
+          error: 'Access revoked',
+          message: 'This subscription was fully refunded. Pro access is no longer available.'
+        });
       }
     }
     
@@ -311,26 +388,51 @@ router.post('/generate', csrfProtection, async (req, res) => {
       });
     }
     
-    // Resolve station title if missing/placeholder
-    let resolvedStationTitle = stationTitle;
-    if (!resolvedStationTitle || resolvedStationTitle === 'Tide Station') {
-      const lookedUpTitle = resolveStationTitle(country, stationID);
-      if (lookedUpTitle) {
-        resolvedStationTitle = lookedUpTitle;
-      }
+    // Station metadata, rather than caller-provided text, labels new output.
+    const lookedUpTitle = resolveStationTitle(country, stationID);
+    const resolvedStationTitle = lookedUpTitle || stationTitle;
+
+    // Derive timezone from station coordinates when possible
+    const stationCoords = resolveStationCoords(country, stationID);
+    const derivedTz = stationCoords ? timezoneFromCoords(stationCoords.lat, stationCoords.lon) : null;
+    // Tide boundaries require the station timezone; UTC is the safe fallback when station coordinates are unavailable.
+    const stationTimezone = derivedTz || 'UTC';
+    if (derivedTz) {
+      storeTimezoneOnUser(db, req.user._id, derivedTz);
+    }
+    if (includeGoldenHour && !stationCoords) {
+      return res.status(400).json({ error: 'A supported tide station is required for Golden Hour' });
     }
 
     // Generate ICS content on-demand
     console.log('[downloads] Generating ICS for subscription user:', req.user._id);
-    const icsContent = await generateICS({
+    const tideIcs = await generateICS({
       id: stationID,
       title: resolvedStationTitle,
       country,
       userTimezone: userTimezone || 'UTC',
+      stationTimezone,
       feet: feet || false,
       startDate: new Date(),
       endDate: subscriptionPeriodEnd || null
     });
+    let icsContent = tideIcs;
+    if (includeGoldenHour) {
+      const goldenIcs = generateGoldenHourICS({
+        lat: stationCoords.lat,
+        lng: stationCoords.lon,
+        locationName: resolvedStationTitle,
+        startDate: new Date(),
+        endDate: subscriptionPeriodEnd || new Date(Date.now() + 365 * 24 * 60 * 60 * 1000),
+        timezone: stationTimezone
+      });
+      icsContent = mergeTideAndGoldenHourICS(
+        tideIcs,
+        goldenIcs,
+        `Tide + Golden Hour - ${resolvedStationTitle}`,
+        stationTimezone
+      );
+    }
     
     // Stream file directly in response
     const safeTitle = (resolvedStationTitle || stationID || 'tide-calendar').replace(/[^a-zA-Z0-9]/g, '_');
@@ -393,6 +495,19 @@ router.post('/moon', csrfProtection, async (req, res) => {
       return res.status(404).json({ error: 'User not found' });
     }
 
+    if (user.stripeSubscriptionId) {
+      const proRefunded = await hasProSubscriptionFullyRefundedPurchase(
+        req.user._id,
+        user.stripeSubscriptionId
+      );
+      if (proRefunded) {
+        return res.status(403).json({
+          error: 'Access revoked',
+          message: 'This subscription was fully refunded. Pro access is no longer available.'
+        });
+      }
+    }
+
     // Determine Pro (subscription) entitlement
     let hasActiveSubscription = user.subscriptionStatus === 'active' &&
       user.subscriptionCurrentPeriodEnd &&
@@ -402,12 +517,40 @@ router.post('/moon', csrfProtection, async (req, res) => {
       ? new Date(user.subscriptionCurrentPeriodEnd)
       : null;
 
+    // Verify directly with Stripe when possible (mirrors entitlements endpoint logic)
+    if (!hasActiveSubscription && user.stripeSubscriptionId) {
+      try {
+        const subscription = await stripe.subscriptions.retrieve(user.stripeSubscriptionId);
+        if (subscription.status === 'active') {
+          hasActiveSubscription = true;
+          if (subscription.current_period_end) {
+            subscriptionEnd = new Date(subscription.current_period_end * 1000);
+          } else if (!subscriptionEnd) {
+            subscriptionEnd = new Date(Date.now() + 365 * 24 * 60 * 60 * 1000);
+          }
+          const updateSet = {
+            subscriptionStatus: subscription.status,
+            unlimited: true,
+            updatedAt: new Date()
+          };
+          if (subscriptionEnd) updateSet.subscriptionCurrentPeriodEnd = subscriptionEnd;
+          await db.collection('users').updateOne(
+            { _id: new ObjectId(req.user._id) },
+            { $set: updateSet }
+          );
+        }
+      } catch (stripeErr) {
+        console.error('[moon] Stripe verification error:', stripeErr.message);
+      }
+    }
+
     // Fallback: check purchases for subscription info if needed
     if (!hasActiveSubscription) {
       const subscriptionPurchase = await db.collection('purchases').findOne(
         {
           userId: new ObjectId(req.user._id),
-          product: 'subscription'
+          product: 'subscription',
+          $and: [purchaseNotFullyRefundedFilter]
         },
         { sort: { createdAt: -1 } }
       );
@@ -421,11 +564,30 @@ router.post('/moon', csrfProtection, async (req, res) => {
       }
     }
 
+    const stripeSubForRefundCheck =
+      user.stripeSubscriptionId ||
+      (
+        await db.collection('purchases').findOne(
+          { userId: new ObjectId(req.user._id), product: 'subscription' },
+          { sort: { createdAt: -1 } }
+        )
+      )?.stripeSubscriptionId;
+    if (
+      stripeSubForRefundCheck &&
+      (await hasProSubscriptionFullyRefundedPurchase(req.user._id, stripeSubForRefundCheck))
+    ) {
+      return res.status(403).json({
+        error: 'Access revoked',
+        message: 'This subscription was fully refunded. Pro access is no longer available.'
+      });
+    }
+
     // Determine standalone moon entitlements
     const moonPurchases = await db.collection('purchases')
       .find({
         userId: new ObjectId(req.user._id),
-        product: 'moon'
+        product: 'moon',
+        $and: [purchaseNotFullyRefundedFilter]
       })
       .toArray();
 
@@ -435,6 +597,7 @@ router.post('/moon', csrfProtection, async (req, res) => {
     let standaloneAllowed = false;
 
     for (const p of moonPurchases) {
+      if (p.fullyRefundedAt) continue;
       const purchaseDate = p.purchaseDate || p.createdAt;
       if (!purchaseDate) continue;
       const entitlementEnd = p.entitlementEnd || addCalendarYear(purchaseDate);
@@ -477,9 +640,16 @@ router.post('/moon', csrfProtection, async (req, res) => {
       });
     }
 
-    const userTimezone = (req.body && req.body.userTimezone != null)
-      ? String(req.body.userTimezone).trim() || 'UTC'
-      : 'UTC';
+    // Timezone resolution: browser hint → stored user timezone → UTC fallback
+    const browserTz = (req.body && req.body.userTimezone)
+      ? String(req.body.userTimezone).trim() || null
+      : null;
+    const storedTz = user.lastKnownTimezone || null;
+    const userTimezone = (browserTz && browserTz !== 'UTC' ? browserTz : null)
+      || (storedTz && storedTz !== 'UTC' ? storedTz : null)
+      || browserTz
+      || storedTz
+      || 'UTC';
     const icsContent = generateMoonCalendar(todayUtc, endUtc, userTimezone);
     const year = todayUtc.getUTCFullYear();
     const filename = `moon-phases-${year}.ics`;
@@ -515,6 +685,13 @@ router.post('/golden/regenerate/:purchaseId', csrfProtection, async (req, res) =
     if (!purchase) {
       return res.status(404).json({ error: 'Purchase not found or access denied' });
     }
+
+    if (purchase.fullyRefundedAt) {
+      return res.status(403).json({
+        error: 'Access revoked',
+        message: 'This purchase was fully refunded. Access is no longer available.'
+      });
+    }
     const now = new Date();
     if (purchase.expiresAt && new Date(purchase.expiresAt) < now) {
       return res.status(410).json({
@@ -533,7 +710,9 @@ router.post('/golden/regenerate/:purchaseId', csrfProtection, async (req, res) =
       : purchaseDate
         ? new Date(new Date(purchaseDate).getTime() + 365 * 24 * 60 * 60 * 1000)
         : new Date(startDate.getTime() + 365 * 24 * 60 * 60 * 1000);
-    const timezone = (params.userTimezone && String(params.userTimezone).trim()) || 'UTC';
+    const goldenGeoTz = timezoneFromCoords(params.lat, params.lng);
+    const timezone = goldenGeoTz || (params.userTimezone && String(params.userTimezone).trim()) || 'UTC';
+    storeTimezoneOnUser(db, req.user._id, timezone);
     const icsContent = generateGoldenHourICS({
       lat: params.lat,
       lng: params.lng,
@@ -556,12 +735,15 @@ const goldenGenerateSchema = z.object({
   lat: z.number(),
   lng: z.number(),
   locationName: z.string().min(1).optional().default('Location'),
-  userTimezone: z.string().optional().default('UTC')
+  userTimezone: z.string().optional().default('UTC'),
+  // This endpoint is retained solely for a previously recorded Pro download.
+  legacyHistory: z.literal(true)
 });
 
 /**
  * POST /api/downloads/golden
- * Generates Golden Hour ICS for Pro users (any location). No purchase required.
+ * Regenerates a previously recorded standalone Pro Golden Hour calendar.
+ * New Golden Hour creation must use a supported tide station via /generate.
  */
 router.post('/golden', csrfProtection, async (req, res) => {
   try {
@@ -572,6 +754,19 @@ router.post('/golden', csrfProtection, async (req, res) => {
     const user = await db.collection('users').findOne({ _id: new ObjectId(req.user._id) });
     if (!user) return res.status(404).json({ error: 'User not found' });
 
+    if (user.stripeSubscriptionId) {
+      const proRefunded = await hasProSubscriptionFullyRefundedPurchase(
+        req.user._id,
+        user.stripeSubscriptionId
+      );
+      if (proRefunded) {
+        return res.status(403).json({
+          error: 'Access revoked',
+          message: 'This subscription was fully refunded. Pro access is no longer available.'
+        });
+      }
+    }
+
     let hasActiveSubscription = user.subscriptionStatus === 'active' &&
       user.subscriptionCurrentPeriodEnd &&
       new Date(user.subscriptionCurrentPeriodEnd) > new Date();
@@ -581,42 +776,85 @@ router.post('/golden', csrfProtection, async (req, res) => {
     if (!hasActiveSubscription && user.stripeSubscriptionId) {
       try {
         const subscription = await stripe.subscriptions.retrieve(user.stripeSubscriptionId);
-        hasActiveSubscription = subscription.status === 'active';
-        if (subscription.current_period_end) {
-          const periodEnd = new Date(subscription.current_period_end * 1000);
-          if (periodEnd > new Date()) {
-            hasActiveSubscription = true;
-            subscriptionEnd = periodEnd;
+        if (subscription.status === 'active') {
+          hasActiveSubscription = true;
+          if (subscription.current_period_end) {
+            subscriptionEnd = new Date(subscription.current_period_end * 1000);
+          } else if (!subscriptionEnd) {
+            subscriptionEnd = new Date(Date.now() + 365 * 24 * 60 * 60 * 1000);
           }
+          const updateSet = {
+            subscriptionStatus: subscription.status,
+            unlimited: true,
+            updatedAt: new Date()
+          };
+          if (subscriptionEnd) updateSet.subscriptionCurrentPeriodEnd = subscriptionEnd;
+          await db.collection('users').updateOne(
+            { _id: new ObjectId(req.user._id) },
+            { $set: updateSet }
+          );
         }
       } catch (_) {}
     }
     if (!hasActiveSubscription) {
       const subPurchase = await db.collection('purchases').findOne({
         userId: new ObjectId(req.user._id),
-        product: 'subscription'
+        product: 'subscription',
+        $and: [purchaseNotFullyRefundedFilter]
       }, { sort: { createdAt: -1 } });
       if (subPurchase?.subscriptionCurrentPeriodEnd && new Date(subPurchase.subscriptionCurrentPeriodEnd) > new Date()) {
         hasActiveSubscription = true;
         subscriptionEnd = new Date(subPurchase.subscriptionCurrentPeriodEnd);
       }
     }
+
+    const stripeSubGolden =
+      user.stripeSubscriptionId ||
+      (
+        await db.collection('purchases').findOne(
+          { userId: new ObjectId(req.user._id), product: 'subscription' },
+          { sort: { createdAt: -1 } }
+        )
+      )?.stripeSubscriptionId;
+    if (
+      stripeSubGolden &&
+      (await hasProSubscriptionFullyRefundedPurchase(req.user._id, stripeSubGolden))
+    ) {
+      return res.status(403).json({
+        error: 'Access revoked',
+        message: 'This subscription was fully refunded. Pro access is no longer available.'
+      });
+    }
+
     if (!hasActiveSubscription) {
       return res.status(403).json({
         error: 'Pro subscription required',
-        message: 'Golden Hour generation for any location requires an active Pro subscription.'
+        message: 'An active Pro subscription is required to regenerate this historical Golden Hour calendar.'
+      });
+    }
+
+    const historicalDownload = await db.collection('subscription_downloads').findOne({
+      userId: new ObjectId(req.user._id),
+      product: 'golden_hour',
+      lat: validated.lat,
+      lng: validated.lng
+    });
+    if (!historicalDownload) {
+      return res.status(403).json({
+        error: 'Historical Golden Hour download not found',
+        message: 'New Golden Hour calendars must be created from a supported tide station.'
       });
     }
 
     if (!subscriptionEnd) {
-      return res.status(400).json({
-        error: 'Subscription period end unavailable',
-        message: 'Unable to determine your subscription period end. Please try again or contact support.'
-      });
+      subscriptionEnd = new Date(Date.now() + 365 * 24 * 60 * 60 * 1000);
+      console.warn('[golden] subscriptionEnd null for active subscription, using 1-year fallback');
     }
     const endDate = subscriptionEnd;
     const startDate = new Date();
-    const timezone = (validated.userTimezone && String(validated.userTimezone).trim()) || 'UTC';
+    const geoTz = timezoneFromCoords(validated.lat, validated.lng);
+    const browserTz = (validated.userTimezone && String(validated.userTimezone).trim()) || null;
+    const timezone = geoTz || browserTz || 'UTC';
     const icsContent = generateGoldenHourICS({
       lat: validated.lat,
       lng: validated.lng,
@@ -625,33 +863,17 @@ router.post('/golden', csrfProtection, async (req, res) => {
       endDate,
       timezone
     });
+
+    storeTimezoneOnUser(db, req.user._id, timezone);
+
     const safeName = (validated.locationName || 'golden-hour').replace(/[^a-zA-Z0-9]/g, '_');
     res.setHeader('Content-Type', 'text/calendar; charset=utf-8');
     res.setHeader('Content-Disposition', `attachment; filename="${safeName}-golden-hour.ics"`);
 
     try {
       await db.collection('subscription_downloads').updateOne(
-        {
-          userId: new ObjectId(req.user._id),
-          product: 'golden_hour',
-          lat: validated.lat,
-          lng: validated.lng
-        },
-        {
-          $set: {
-            locationName: validated.locationName || 'Location',
-            userTimezone: timezone,
-            updatedAt: new Date(),
-            product: 'golden_hour'
-          },
-          $setOnInsert: {
-            createdAt: new Date()
-          },
-          $inc: {
-            downloadCount: 1
-          }
-        },
-        { upsert: true }
+        { _id: historicalDownload._id },
+        { $set: { updatedAt: new Date() }, $inc: { downloadCount: 1 } }
       );
     } catch (historyError) {
       console.error('[downloads] Failed to track Golden Hour subscription download:', historyError);

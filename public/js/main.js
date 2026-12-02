@@ -122,6 +122,25 @@ async function refreshAuthUI() {
   }
 }
 
+// Signup form time-trap: timestamp issued by the server when the modal opens.
+// We attach it to the submission so the server can reject forms that POST too
+// fast (a strong bot signal). Re-fetched each time the modal opens so the
+// minimum-age check is enforced even if the user revisits the modal.
+let signupFormIssuedAt = 0;
+
+async function refreshSignupFormToken() {
+  try {
+    const res = await fetch('/api/auth/signup-form-token', { credentials: 'include' });
+    if (!res.ok) return;
+    const data = await res.json();
+    signupFormIssuedAt = Number(data?.issuedAt) || Date.now();
+  } catch (e) {
+    // If this fails the server will fall back to the body-supplied timestamp;
+    // we still set a reasonable value so honest users aren't blocked.
+    signupFormIssuedAt = Date.now();
+  }
+}
+
 // Auth modal functions
 function openAuthModal(mode = 'signup') {
   const modal = document.getElementById('authModal');
@@ -149,6 +168,8 @@ function openAuthModal(mode = 'signup') {
   }
 
   resetForgotPasswordUI();
+
+  refreshSignupFormToken();
 
   // Show modal
   if (window.bootstrap?.Modal) {
@@ -200,7 +221,26 @@ async function handleAuth(formData, isSignup = false) {
       throw new Error(errorMessage);
     }
 
-    const { user } = await response.json();
+    const payload = await response.json();
+    const { user } = payload;
+
+    // Idempotent signup path: server accepted the request without creating a
+    // new session (either the address already has an account, or the form
+    // tripped the honeypot/time-trap). We show a generic "check your email"
+    // banner that's identical to the legitimate-new-account case so the form
+    // can't be used to enumerate which emails are registered.
+    if (isSignup && !user) {
+      setVerificationBannerState({
+        title: 'Check your email',
+        message: 'If we were able to create or update your account, a verification email is on its way. It can take a few minutes to arrive — check your spam folder too.',
+        variant: 'info',
+        showResend: false,
+        showContinue: false,
+        showSelectLink: false,
+        showDismiss: true
+      });
+      return true;
+    }
 
     // New session: clear cached CSRF so logout/checkout get a token for this session
     csrfToken = null;
@@ -325,10 +365,37 @@ const setForgotState = (show) => {
 forgotPasswordLink?.addEventListener('click', () => setForgotState(true));
 forgotPasswordBack?.addEventListener('click', () => setForgotState(false));
 
+// Lock the submit button for `seconds` with a visible countdown, then restore.
+// Pure UX: makes accidental double-clicks impossible and gives bots one fewer
+// trivially-cheap signal to spam. The real defense is server-side rate limiting.
+function lockButtonWithCountdown(button, seconds) {
+  if (!button) return;
+  const originalText = button.dataset.originalText || button.textContent;
+  button.dataset.originalText = originalText;
+  button.disabled = true;
+
+  let remaining = seconds;
+  button.textContent = `Wait ${remaining}s`;
+  const tick = setInterval(() => {
+    remaining -= 1;
+    if (remaining <= 0) {
+      clearInterval(tick);
+      button.disabled = false;
+      button.textContent = originalText;
+      delete button.dataset.originalText;
+    } else {
+      button.textContent = `Wait ${remaining}s`;
+    }
+  }, 1000);
+}
+
 forgotPasswordForm?.addEventListener('submit', async (e) => {
   e.preventDefault();
   const formData = new FormData(e.target);
   const email = formData.get('email');
+  const submitBtn = e.target.querySelector('button[type="submit"]');
+
+  lockButtonWithCountdown(submitBtn, 10);
 
   try {
     const response = await fetch('/api/auth/forgot-password', {
@@ -338,7 +405,7 @@ forgotPasswordForm?.addEventListener('submit', async (e) => {
       body: JSON.stringify({ email })
     });
 
-    let message = 'If that email exists, we sent a reset link.';
+    let message = 'If an account uses that email, we just sent a reset link. Check your inbox (and spam folder) in the next few minutes.';
     if (!response.ok) {
       try {
         const data = await response.json();
@@ -367,7 +434,9 @@ document.getElementById('signupForm')?.addEventListener('submit', async (e) => {
     email: formData.get('email'),
     password: formData.get('password'),
     firstName: formData.get('firstName') || undefined,
-    lastName: formData.get('lastName') || undefined
+    lastName: formData.get('lastName') || undefined,
+    company: formData.get('company') || '',
+    formIssuedAt: signupFormIssuedAt
   };
   await handleAuth(data, true);
 });
@@ -496,8 +565,75 @@ window.addEventListener('DOMContentLoaded', () => {
 // Declare the map variable at a global scope so it’s accessible throughout the file
 let map;
 
-// Entitlements cache (used to show Pro-only UI like Golden Hour checkbox on tide popup)
+// Entitlements cache (used to label Golden Hour consistently in station popups).
 let isUnlimitedProUser = false;
+
+function updatePopupGoldenHourLabels() {
+  document.querySelectorAll('.station-golden-label').forEach((label) => {
+    label.textContent = isUnlimitedProUser
+      ? 'Add Golden Hour for this station (Included with Pro)'
+      : 'Add Golden Hour for this station (+$4.99)';
+  });
+}
+
+function applyProSubscriberUI() {
+  // Plan strip: replace two cards with single subscriber card
+  const planStripCards = document.querySelector('.plan-strip-cards');
+  if (planStripCards) {
+    planStripCards.innerHTML = `
+      <div class="plan-strip-card plan-strip-card--pro" style="max-width:520px; margin:0 auto;">
+        <div class="plan-strip-badge plan-strip-badge--pro">Pro Subscriber</div>
+        <h3 class="plan-strip-name">You're a Pro</h3>
+        <p class="plan-strip-hook">You have unlimited access to everything TideInCal offers.</p>
+        <ul class="plan-strip-list">
+          <li><i class="bi bi-check-circle-fill"></i> Unlimited tide stations, any beach, harbor or marina</li>
+          <li><i class="bi bi-check-circle-fill"></i> 🌕 Moon Phases synced to your calendar</li>
+          <li><i class="bi bi-check-circle-fill"></i> Golden Hour with every supported station</li>
+          <li><i class="bi bi-check-circle-fill"></i> Regenerate or refresh anytime, no extra cost</li>
+        </ul>
+        <a href="/account" class="cta-button plan-strip-cta">Go to My Account</a>
+        <a href="#mapSection" class="cta-button plan-strip-cta" style="background:linear-gradient(135deg,rgba(21,27,72,1) 20%,#3b4a8a 80%); margin-top:0.5em;">Find My Station</a>
+      </div>`;
+  }
+
+  // Plan strip heading
+  const planStripHeading = document.querySelector('.plan-strip-heading');
+  if (planStripHeading) planStripHeading.textContent = 'Your Pro Plan';
+  const planStripSub = document.querySelector('.plan-strip-sub');
+  if (planStripSub) planStripSub.textContent = 'Unlimited access. Every feature. No extra charges.';
+
+  // Moon phase section: swap CTA
+  const moonCta = document.querySelector('.moon-cta');
+  if (moonCta) {
+    moonCta.textContent = '🌕 Get Moon Phases';
+    moonCta.setAttribute('href', '/account');
+    moonCta.removeAttribute('onclick');
+  }
+  const moonCallout = document.querySelector('.moon-pro-callout');
+  if (moonCallout) {
+    const badge = moonCallout.querySelector('.moon-pro-badge');
+    if (badge) badge.textContent = 'You Have This';
+    const text = moonCallout.querySelector('.moon-pro-text');
+    if (text) text.textContent = 'Moon Phases are ready and waiting in your account. Download them anytime.';
+    const trust = moonCallout.querySelector('.moon-trust');
+    if (trust) trust.textContent = 'Included with your Pro subscription';
+  }
+
+  // Moon eyebrow
+  const moonEyebrow = document.querySelector('.moon-eyebrow');
+  if (moonEyebrow) moonEyebrow.textContent = 'Included In Your Plan';
+
+  // Golden Hour section: update Go Pro pricing card for subscribers
+  const ghProInner = document.querySelector('.gh-pro-inner');
+  if (ghProInner) {
+    const label = ghProInner.querySelector('.gh-price-label');
+    if (label) label.textContent = 'Your Plan';
+    const note = ghProInner.querySelector('.gh-price-note');
+    if (note) note.textContent = 'included with your Pro subscription';
+  }
+  updatePopupGoldenHourLabels();
+}
+
 (async function initEntitlementsForMap() {
   try {
     const authRes = await fetch('/api/auth/me', { credentials: 'include' });
@@ -508,6 +644,9 @@ let isUnlimitedProUser = false;
     if (res.ok) {
       const { unlimited } = await res.json();
       isUnlimitedProUser = !!unlimited;
+      if (isUnlimitedProUser) {
+        applyProSubscriberUI();
+      }
     }
   } catch (e) {
     // Ignore; non-auth users simply won't see Pro-only UI
@@ -530,17 +669,17 @@ const renderModalContent = (title, id, region, lat, lon, type) => {
         <h6 class="card-text">
           Select "Download File" to get 1 Year Of Tide Data To Your Calendar from this station
         </h6>
+        <div class="form-check station-golden-option d-flex align-items-center justify-content-center gap-2 mb-3">
+          <input class="form-check-input station-golden-checkbox" type="checkbox" id="stationGoldenCheckbox-${id}">
+          <label class="form-check-label mb-0 station-golden-label" for="stationGoldenCheckbox-${id}">
+            ${isUnlimitedProUser
+              ? 'Add Golden Hour for this station (Included with Pro)'
+              : 'Add Golden Hour for this station (+$4.99)'}
+          </label>
+        </div>
         <button class="btn download-btn" onclick="handleDownloadClick('${id}', '${title.replace(/'/g, "\\'")}', '${region}')">
           <img src="/img/whiteLogo.png" alt="calendar icon">Download File
         </button>
-        <div class="mt-3 d-none" id="proGoldenWrap-${id}">
-          <div class="form-check d-flex align-items-center justify-content-center gap-2">
-            <input class="form-check-input pro-golden-checkbox" type="checkbox" id="proGoldenCheckbox-${id}">
-            <label class="form-check-label mb-0" for="proGoldenCheckbox-${id}">
-              Add Golden Hour To This Location
-            </label>
-          </div>
-        </div>
       </div>
     </div>`;
 };
@@ -548,12 +687,12 @@ const renderModalContent = (title, id, region, lat, lon, type) => {
 // Handle download button click
 // Global variables to store station context for plan chooser
 let pendingStationContext = null;
-/** 'tide' | 'golden_only' - whether planModal was opened from a tide station or a Golden Hour–only location */
-let pendingContextType = 'tide';
-/** For Golden Hour–only flow: { lat, lng, label }. Set when opening from search marker or current location. */
-let pendingGoldenLocation = null;
 /** Last clicked tide station coords so we can add them to pendingStationContext (for tide+golden). */
 let lastClickedStationLatLon = null;
+
+function createStationCheckoutContext(station, includeGoldenHour) {
+  return window.TideInCalStationGolden.createStationContext(station, includeGoldenHour);
+}
 
 /** User timezone for Golden Hour (and other) flows. Prefer real timezone; fallback UTC. */
 function getUserTimezone() {
@@ -715,6 +854,17 @@ async function startCheckoutSession(checkoutData) {
   throw new Error('No checkout URL received');
 }
 
+function recordProductSelection(productType, stationCountry = 'unknown') {
+  // keepalive improves delivery across navigation without serially delaying UI.
+  void fetch('/api/funnel/product-selected', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    credentials: 'include',
+    keepalive: true,
+    body: JSON.stringify({ productType, stationCountry: stationCountry || 'unknown' })
+  }).catch(() => {});
+}
+
 async function maybeResumeCheckoutAfterVerification() {
   const verifiedFlag = localStorage.getItem(EMAIL_VERIFIED_FLAG);
   if (!verifiedFlag) return;
@@ -817,15 +967,14 @@ async function attemptResumeCheckout() {
 
 async function handleDownloadClick(stationID, stationTitle, country) {
   try {
-    pendingContextType = 'tide';
-    pendingGoldenLocation = null;
-    pendingStationContext = {
+    recordProductSelection('single', country);
+    pendingStationContext = createStationCheckoutContext({
       stationID,
       stationTitle,
       country,
       lat: lastClickedStationLatLon?.lat,
       lon: lastClickedStationLatLon?.lon
-    };
+    }, document.getElementById(`stationGoldenCheckbox-${stationID}`)?.checked === true);
 
     // Check if user is authenticated
     const authResponse = await fetch('/api/auth/me', { credentials: 'include' });
@@ -863,19 +1012,16 @@ async function handleDownloadClick(stationID, stationTitle, country) {
         const { unlimited } = await entRes.json();
         isUnlimitedProUser = !!unlimited;
         if (unlimited) {
+          updatePopupGoldenHourLabels();
           // For Pro users, use tide -> dlFile flow directly, with optional Golden Hour add-on for this station
-          const checkbox = document.getElementById(`proGoldenCheckbox-${stationID}`);
-          const includeGoldenHour = checkbox?.checked === true;
+          const includeGoldenHour = pendingStationContext.includeGoldenHour === true;
           const params = new URLSearchParams({
             stationID,
             stationTitle,
             country
           });
-          if (includeGoldenHour && lastClickedStationLatLon) {
+          if (includeGoldenHour) {
             params.set('includeGoldenHour', 'true');
-            params.set('goldenLat', String(lastClickedStationLatLon.lat));
-            params.set('goldenLng', String(lastClickedStationLatLon.lon));
-            params.set('goldenLocationName', stationTitle);
           }
           window.location.href = `/dlFile.html?${params.toString()}`;
           return;
@@ -905,84 +1051,19 @@ async function handleDownloadClick(stationID, stationTitle, country) {
 // Make handleDownloadClick globally available
 window.handleDownloadClick = handleDownloadClick;
 
-/** Golden Hour search marker: one at a time, state for lat/lng/label */
-let goldenSearchMarker = null;
-let goldenSearchLocation = null;
-
-/** Called when user clicks "Create Golden Hour Calendar" on the Golden Hour search marker. Opens planModal (or Pro direct download). */
-async function handleGoldenHourLocationClick() {
-  if (!goldenSearchLocation) return;
-  const customLabel = document.getElementById('goldenSearchLabel')?.value?.trim() || goldenSearchLocation.label;
-  pendingGoldenLocation = { ...goldenSearchLocation, label: customLabel };
-  pendingContextType = 'golden_only';
-  pendingStationContext = null;
-  const authResponse = await fetch('/api/auth/me', { credentials: 'include' });
-  if (!authResponse.ok) {
-    openAuthModal('signup');
-    return;
-  }
-  const { user } = await authResponse.json();
-  if (!user) {
-    openAuthModal('signup');
-    return;
-  }
-  openPlanModal();
-}
-window.handleGoldenHourLocationClick = handleGoldenHourLocationClick;
-
-// Pro: generate Golden Hour for current context (search marker or current location) and download
-async function generateGoldenHourProAndDownload() {
-  if (!pendingGoldenLocation) return;
-  const { lat, lng, label } = pendingGoldenLocation;
-  try {
-    const token = await getCsrfToken();
-    const res = await fetch('/api/downloads/golden', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json', 'X-CSRF-Token': token },
-      credentials: 'include',
-      body: JSON.stringify({ lat, lng, locationName: label || 'Location', userTimezone: getUserTimezone() })
-    });
-    if (!res.ok) {
-      const err = await res.json().catch(() => ({}));
-      throw new Error(err.message || err.error || 'Failed to generate Golden Hour');
-    }
-    const blob = await res.blob();
-    const filename = res.headers.get('Content-Disposition')?.match(/filename="?([^"]+)"?/)?.[1] || 'golden-hour.ics';
-    const url = window.URL.createObjectURL(blob);
-    const a = document.createElement('a');
-    a.href = url;
-    a.download = filename;
-    document.body.appendChild(a);
-    a.click();
-    document.body.removeChild(a);
-    window.URL.revokeObjectURL(url);
-  } catch (e) {
-    console.error('Golden Hour generation error:', e);
-    setVerificationBannerState({
-      title: 'Golden Hour unavailable',
-      message: e.message || 'Failed to generate Golden Hour calendar. Please try again.',
-      variant: 'danger',
-      showResend: false,
-      showContinue: false,
-      showSelectLink: false,
-      showDismiss: true
-    });
-  }
-}
-
 // Plan chooser modal functions
 async function openPlanModal() {
   setCheckoutButtonsLoading(false);
+  const planGoldenCheckbox = document.getElementById('planIncludeGoldenHour');
+  if (planGoldenCheckbox) {
+    planGoldenCheckbox.checked = pendingStationContext?.includeGoldenHour === true;
+  }
   try {
     const response = await fetch('/api/auth/me/entitlements', { credentials: 'include' });
     if (response.ok) {
       const { unlimited, oneTimePurchases } = await response.json();
 
       if (unlimited) {
-        if (pendingGoldenLocation) {
-          await generateGoldenHourProAndDownload();
-          return;
-        }
         if (!pendingStationContext) {
           console.error('Station context missing for unlimited download');
           return;
@@ -993,6 +1074,9 @@ async function openPlanModal() {
           stationTitle,
           country
         });
+        if (pendingStationContext.includeGoldenHour) {
+          params.set('includeGoldenHour', 'true');
+        }
         window.location.href = `/dlFile.html?${params.toString()}`;
         return;
       }
@@ -1082,16 +1166,23 @@ function moveFocusOutOfModal(modal) {
 
 async function selectPlan(plan, fromUpsell = false, _triggerButton = null) {
   try {
+    if (plan === 'unlimited' && isUnlimitedProUser) {
+      window.location.href = '/account';
+      return;
+    }
+
     const includeMoon = document.getElementById('planIncludeMoon')?.checked === true;
     const includeGoldenHour = document.getElementById('planIncludeGoldenHour')?.checked === true;
+    if (pendingStationContext) {
+      pendingStationContext = window.TideInCalStationGolden.withGoldenHourChoice(
+        pendingStationContext,
+        includeGoldenHour
+      );
+    }
 
     if (plan === 'single') {
-      const isGoldenOnly = pendingContextType === 'golden_only' && pendingGoldenLocation;
-      if (!isGoldenOnly && !pendingStationContext) {
-        throw new Error('Select a tide station or a location for Golden Hour first.');
-      }
-      if (isGoldenOnly && !pendingGoldenLocation) {
-        throw new Error('Select a location for Golden Hour first.');
+      if (!pendingStationContext) {
+        throw new Error('Select a supported tide station first.');
       }
     }
 
@@ -1106,29 +1197,22 @@ async function selectPlan(plan, fromUpsell = false, _triggerButton = null) {
     };
 
     if (plan === 'single') {
-      const isGoldenOnly = pendingContextType === 'golden_only' && pendingGoldenLocation;
-      if (isGoldenOnly) {
-        checkoutData.goldenOnly = true;
-        checkoutData.goldenLat = pendingGoldenLocation.lat;
-        checkoutData.goldenLng = pendingGoldenLocation.lng;
-        checkoutData.goldenLocationName = pendingGoldenLocation.label || 'Location';
-      } else {
-        checkoutData.stationID = pendingStationContext.stationID;
-        checkoutData.stationTitle = pendingStationContext.stationTitle;
-        checkoutData.country = pendingStationContext.country;
-        checkoutData.stationLat = pendingStationContext.lat;
-        checkoutData.stationLng = pendingStationContext.lon;
-        if (includeGoldenHour && pendingStationContext) {
-          checkoutData.goldenLat = pendingStationContext.lat;
-          checkoutData.goldenLng = pendingStationContext.lon;
-          checkoutData.goldenLocationName = pendingStationContext.stationTitle || 'Location';
-        }
-      }
+      checkoutData.stationID = pendingStationContext.stationID;
+      checkoutData.stationTitle = pendingStationContext.stationTitle;
+      checkoutData.country = pendingStationContext.country;
+      checkoutData.stationLat = pendingStationContext.lat;
+      checkoutData.stationLng = pendingStationContext.lon;
     }
 
     if (plan === 'unlimited' && fromUpsell && upsellOfferActive) {
       checkoutData.useProOffer = true;
     }
+    const selectedProduct = plan === 'unlimited'
+      ? 'subscription'
+      : checkoutData.includeGoldenHour
+          ? 'tide_and_golden'
+          : 'single';
+    recordProductSelection(selectedProduct, checkoutData.country || 'unknown');
     // Close modals (move focus out first to avoid aria-hidden + focused descendant)
     const planModal = document.getElementById('planModal');
     const upsellModal = document.getElementById('upsellModal');
@@ -1252,35 +1336,7 @@ function closeUpsellAndContinue() {
     }
   }
 
-  // Golden Hour–only: go straight to Stripe after modal closes (await so redirect isn't lost)
-  if (pendingContextType === 'golden_only' && pendingGoldenLocation) {
-    const checkoutData = {
-      plan: 'single',
-      goldenOnly: true,
-      includeGoldenHour: true,
-      goldenLat: pendingGoldenLocation.lat,
-      goldenLng: pendingGoldenLocation.lng,
-      goldenLocationName: pendingGoldenLocation.label || 'Location',
-      userTimezone: getUserTimezone()
-    };
-    setTimeout(() => {
-      startCheckoutSession(checkoutData).catch((err) => {
-        console.error('Golden Hour checkout error:', err);
-        setVerificationBannerState({
-          title: 'Checkout unavailable',
-          message: err.message || 'Failed to start checkout. Please try again.',
-          variant: 'danger',
-          showResend: false,
-          showContinue: false,
-          showSelectLink: false,
-          showDismiss: true
-        });
-      });
-    }, 350);
-    return;
-  }
-
-  // Tide flow: show plan modal to choose plan and add-ons
+  // Select a station, then choose a plan and optional add-ons.
   setTimeout(() => {
     const modal = document.getElementById('planModal');
     if (modal) {
@@ -1301,6 +1357,11 @@ let pendingGoProAfterAuth = false;
 
 async function goProDirect(e) {
   if (e) e.preventDefault();
+  recordProductSelection('subscription', 'unknown');
+  if (isUnlimitedProUser) {
+    window.location.href = '/account';
+    return;
+  }
   try {
     const authResponse = await fetch('/api/auth/me', { credentials: 'include' });
     if (!authResponse.ok) {
@@ -1314,9 +1375,17 @@ async function goProDirect(e) {
       openAuthModal('signup');
       return;
     }
+    const entRes = await fetch('/api/auth/me/entitlements', { credentials: 'include' });
+    if (entRes.ok) {
+      const { unlimited } = await entRes.json();
+      if (unlimited) {
+        isUnlimitedProUser = true;
+        applyProSubscriberUI();
+        window.location.href = '/account';
+        return;
+      }
+    }
     pendingStationContext = null;
-    pendingContextType = 'tide';
-    pendingGoldenLocation = null;
     await startCheckoutSession({ plan: 'unlimited', userTimezone: getUserTimezone() });
   } catch (error) {
     console.error('Go Pro error:', error);
@@ -1382,6 +1451,7 @@ const loadTideStations = async () => {
         const marker = L.marker([lat, lon], { icon: tideIcon });
 
         marker.on('click', () => {
+          pendingStationContext = null;
           lastClickedStationLatLon = { lat, lon };
           const content = renderModalContent(
             station.name,
@@ -1395,16 +1465,6 @@ const loadTideStations = async () => {
             .setLatLng([lat, lon])
             .setContent(content)
             .openOn(map);
-          // If user is Pro (unlimited), reveal the Golden Hour checkbox for this tide station
-          if (isUnlimitedProUser) {
-            const wrapId = `proGoldenWrap-${station.id}`;
-            setTimeout(() => {
-              const wrap = document.getElementById(wrapId);
-              if (wrap) {
-                wrap.classList.remove('d-none');
-              }
-            }, 0);
-          }
         });
 
         stationMarkerGroup.addLayer(marker);
@@ -1421,6 +1481,8 @@ const loadTideStations = async () => {
     console.error('Error loading tide stations:', error);
   }
 };
+
+let searchedLocationMarker = null;
 
 // Initialize the map
 const initMap = () => {
@@ -1466,7 +1528,8 @@ const initMap = () => {
     collapsed: true
   }).addTo(map);
 
-  // Handle geocoder results: one persistent Golden Hour–only marker (replace previous)
+  // Search helps users find a nearby supported tide station; it never creates a
+  // standalone calendar location.
   geocoder.on('markgeocode', function(e) {
     const result = e.geocode;
     const latlng = result.center;
@@ -1474,44 +1537,28 @@ const initMap = () => {
 
     map.setView(latlng, 12);
 
-    if (goldenSearchMarker) {
-      map.removeLayer(goldenSearchMarker);
-      goldenSearchMarker = null;
+    if (searchedLocationMarker) {
+      map.removeLayer(searchedLocationMarker);
+      searchedLocationMarker = null;
     }
-
-    goldenSearchLocation = { lat: latlng.lat, lng: latlng.lng, label };
 
     const popupContent = `
       <div class="card">
         <div class="card-body">
-          <p class="card-label">Golden Hour location</p>
+          <p class="card-label">Searched location</p>
           <h6 class="fw-bolder">${label.replace(/</g, '&lt;')}</h6>
-          <input type="text" class="form-control form-control-sm golden-label-input" id="goldenSearchLabel"
-                 placeholder="Calendar label (e.g. Cabin, Mexico Villa)" maxlength="60"
-                 value="${label.replace(/"/g, '&quot;').replace(/</g, '&lt;')}" />
-          <p class="card-text small">Create a Golden Hour calendar for this location.</p>
-          <button class="btn download-btn" onclick="handleGoldenHourLocationClick()">
-            <img src="/img/whiteLogo.png" alt="calendar icon">Create Golden Hour Calendar
-          </button>
+          <p class="card-text small">Search helps you find the map area. Select a supported tide-station pin to create tides or add Golden Hour.</p>
         </div>
       </div>`;
 
-    goldenSearchMarker = L.marker(latlng, {
-      icon: L.icon({
-        iconUrl: '/img/goldenHourIcon.png',
-        iconSize: [60, 65],
-        iconAnchor: [22, 50],
-        className: 'golden-search-marker'
-      })
-    }).addTo(map);
-
-    goldenSearchMarker.bindPopup(popupContent, { className: 'leaflet-popup' });
+    searchedLocationMarker = L.marker(latlng, { icon: myIcon }).addTo(map);
+    searchedLocationMarker.bindPopup(popupContent, { className: 'leaflet-popup' }).openPopup();
   });
 
 
 
 
-  // Store current location for Golden Hour (Pro or planModal)
+  // Current location helps users find nearby supported tide stations.
   let currentLocationMarker = null;
 
   function findMyLocationAndScroll() {
@@ -1534,51 +1581,19 @@ const initMap = () => {
           <div class="card-body">
             <p class="card-label">Current location</p>
             <h6 class="fw-bolder">Your location</h6>
-            <input type="text" class="form-control form-control-sm golden-label-input " id="goldenCurrentLabel"
-                   placeholder="Calendar label (e.g. Home, Beach House)" maxlength="60" />
-            <p class="card-text small">Create a Golden Hour calendar for your current location.</p>
-            <button class="btn download-btn text-center" onclick="handleCurrentLocationGoldenHour()">
-              <img src="/img/whiteLogo.png" alt="calendar icon">Golden Hour Calendar
-            </button>
+            <p class="card-text small">Use this pin to find nearby supported tide stations. Select a station pin to create tides or add Golden Hour.</p>
           </div>
         </div>`;
       currentLocationMarker.bindPopup(popupContent, { className: 'leaflet-popup' });
-      currentLocationMarker.on('popupopen', function () {
-        const input = document.getElementById('goldenCurrentLabel');
-        if (input) {
-          input.focus();
-        }
-      });
     }, (error) => {
       console.warn('Geolocation error:', error);
     });
   }
 
-  async function handleCurrentLocationGoldenHour() {
-    if (!currentLocationMarker) return;
-    const latlng = currentLocationMarker.getLatLng();
-    const customLabel = document.getElementById('goldenCurrentLabel')?.value?.trim() || 'Current Location';
-    pendingGoldenLocation = { lat: latlng.lat, lng: latlng.lng, label: customLabel };
-    pendingContextType = 'golden_only';
-    pendingStationContext = null;
-    const authResponse = await fetch('/api/auth/me', { credentials: 'include' });
-    if (!authResponse.ok) {
-      openAuthModal('signup');
-      return;
-    }
-    const { user } = await authResponse.json();
-    if (!user) {
-      openAuthModal('signup');
-      return;
-    }
-    openPlanModal();
-  }
-  window.handleCurrentLocationGoldenHour = handleCurrentLocationGoldenHour;
-
   // Connect all "Find My Location" buttons
   document.getElementById('mapBtn')?.addEventListener('click', findMyLocationAndScroll);
 
-  // Golden Hour CTA — locate user on map just like "Find My Location"
+  // Golden Hour is offered after selecting a supported station.
   document.getElementById('ghCtaBtn')?.addEventListener('click', (e) => {
     e.preventDefault();
     findMyLocationAndScroll();
