@@ -119,6 +119,7 @@ export async function createPurchaseFromSession(session, db, ObjectId) {
     goldenLat,
     goldenLng,
     goldenLocationName,
+    goldenLocationSource,
     userTimezone: metaTimezone
   } = metadata;
   const goldenTimezone = (metaTimezone && String(metaTimezone).trim()) || 'UTC';
@@ -338,9 +339,12 @@ export async function createPurchaseFromSession(session, db, ObjectId) {
     const now = new Date();
     const purchaseDate = now;
     const expiresAt = new Date(now.getTime() + 365 * 24 * 60 * 60 * 1000);
-    const glat = parseFloat(goldenLat);
-    const glng = parseFloat(goldenLng);
-    const goldenName = goldenLocationName || stationTitle || 'Location';
+    const useStationGoldenLocation = goldenLocationSource === 'station';
+    const glat = useStationGoldenLocation ? undefined : parseFloat(goldenLat);
+    const glng = useStationGoldenLocation ? undefined : parseFloat(goldenLng);
+    const goldenName = useStationGoldenLocation
+      ? stationTitle
+      : goldenLocationName || stationTitle || 'Location';
 
     const tideData = withAttributionFields({
       userId: new ObjectId(userId),
@@ -360,6 +364,7 @@ export async function createPurchaseFromSession(session, db, ObjectId) {
         userTimezone: goldenTimezone || 'UTC',
         feet: false,
         includeGoldenHour: true,
+        goldenLocationSource: useStationGoldenLocation ? 'station' : 'legacy',
         goldenLat: glat,
         goldenLng: glng,
         goldenLocationName: goldenName,

@@ -872,7 +872,13 @@ async function generateGoldenHourSubscriptionDownload(lat, lng, locationName, us
                 'Content-Type': 'application/json',
                 'X-CSRF-Token': token
             },
-            body: JSON.stringify({ lat, lng, locationName: locationName || 'Location', userTimezone: userTimezone || 'UTC' })
+            body: JSON.stringify({
+                lat,
+                lng,
+                locationName: locationName || 'Location',
+                userTimezone: userTimezone || 'UTC',
+                legacyHistory: true
+            })
         });
         if (!response.ok) {
             const error = await response.json().catch(() => ({}));

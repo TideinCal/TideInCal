@@ -169,12 +169,23 @@ router.post('/regenerate/:purchaseId', csrfProtection, async (req, res) => {
     const userTimezone = params.userTimezone || 'UTC';
     const includeGolden = params.includeGoldenHour === true;
     let goldenParams = null;
-    if (includeGolden && params.goldenLat != null && params.goldenLng != null) {
+    if (includeGolden && params.goldenLocationSource === 'station') {
+      const stationCoords = resolveStationCoords(params.country, params.stationId);
+      if (!stationCoords) {
+        return res.status(500).json({ error: 'Station coordinates are unavailable for this Golden Hour add-on' });
+      }
+      goldenParams = {
+        lat: stationCoords.lat,
+        lng: stationCoords.lon,
+        locationName: params.stationTitle || 'Tide Station',
+        timezone: timezoneFromCoords(stationCoords.lat, stationCoords.lon) || 'UTC'
+      };
+    } else if (includeGolden && params.goldenLat != null && params.goldenLng != null) {
       goldenParams = {
         lat: params.goldenLat,
         lng: params.goldenLng,
         locationName: params.goldenLocationName || params.stationTitle || 'Location',
-        userTimezone
+        timezone: timezoneFromCoords(params.goldenLat, params.goldenLng) || userTimezone
       };
     }
     // Legacy: bundled Golden Hour was a separate purchase; find sibling to get coords
@@ -190,7 +201,7 @@ router.post('/regenerate/:purchaseId', csrfProtection, async (req, res) => {
           lat: r.lat,
           lng: r.lng,
           locationName: r.locationName || params.stationTitle || 'Location',
-          userTimezone: r.userTimezone || userTimezone
+          timezone: timezoneFromCoords(r.lat, r.lng) || r.userTimezone || userTimezone
         };
       }
     }
@@ -228,10 +239,10 @@ router.post('/regenerate/:purchaseId', csrfProtection, async (req, res) => {
         locationName: goldenParams.locationName,
         startDate,
         endDate,
-        timezone: goldenParams.userTimezone
+        timezone: goldenParams.timezone
       });
       const calendarName = `Tide + Golden Hour - ${params.stationTitle}`;
-      icsContent = mergeTideAndGoldenHourICS(tideIcs, goldenIcs, calendarName, goldenParams.userTimezone);
+      icsContent = mergeTideAndGoldenHourICS(tideIcs, goldenIcs, calendarName, goldenParams.timezone);
     }
     
     // Stream file directly in response
@@ -377,14 +388,9 @@ router.post('/generate', csrfProtection, async (req, res) => {
       });
     }
     
-    // Resolve station title if missing/placeholder
-    let resolvedStationTitle = stationTitle;
-    if (!resolvedStationTitle || resolvedStationTitle === 'Tide Station') {
-      const lookedUpTitle = resolveStationTitle(country, stationID);
-      if (lookedUpTitle) {
-        resolvedStationTitle = lookedUpTitle;
-      }
-    }
+    // Station metadata, rather than caller-provided text, labels new output.
+    const lookedUpTitle = resolveStationTitle(country, stationID);
+    const resolvedStationTitle = lookedUpTitle || stationTitle;
 
     // Derive timezone from station coordinates when possible
     const stationCoords = resolveStationCoords(country, stationID);
@@ -394,10 +400,13 @@ router.post('/generate', csrfProtection, async (req, res) => {
     if (derivedTz) {
       storeTimezoneOnUser(db, req.user._id, derivedTz);
     }
+    if (includeGoldenHour && !stationCoords) {
+      return res.status(400).json({ error: 'A supported tide station is required for Golden Hour' });
+    }
 
     // Generate ICS content on-demand
     console.log('[downloads] Generating ICS for subscription user:', req.user._id);
-    const icsContent = await generateICS({
+    const tideIcs = await generateICS({
       id: stationID,
       title: resolvedStationTitle,
       country,
@@ -407,6 +416,23 @@ router.post('/generate', csrfProtection, async (req, res) => {
       startDate: new Date(),
       endDate: subscriptionPeriodEnd || null
     });
+    let icsContent = tideIcs;
+    if (includeGoldenHour) {
+      const goldenIcs = generateGoldenHourICS({
+        lat: stationCoords.lat,
+        lng: stationCoords.lon,
+        locationName: resolvedStationTitle,
+        startDate: new Date(),
+        endDate: subscriptionPeriodEnd || new Date(Date.now() + 365 * 24 * 60 * 60 * 1000),
+        timezone: stationTimezone
+      });
+      icsContent = mergeTideAndGoldenHourICS(
+        tideIcs,
+        goldenIcs,
+        `Tide + Golden Hour - ${resolvedStationTitle}`,
+        stationTimezone
+      );
+    }
     
     // Stream file directly in response
     const safeTitle = (resolvedStationTitle || stationID || 'tide-calendar').replace(/[^a-zA-Z0-9]/g, '_');
@@ -709,12 +735,15 @@ const goldenGenerateSchema = z.object({
   lat: z.number(),
   lng: z.number(),
   locationName: z.string().min(1).optional().default('Location'),
-  userTimezone: z.string().optional().default('UTC')
+  userTimezone: z.string().optional().default('UTC'),
+  // This endpoint is retained solely for a previously recorded Pro download.
+  legacyHistory: z.literal(true)
 });
 
 /**
  * POST /api/downloads/golden
- * Generates Golden Hour ICS for Pro users (any location). No purchase required.
+ * Regenerates a previously recorded standalone Pro Golden Hour calendar.
+ * New Golden Hour creation must use a supported tide station via /generate.
  */
 router.post('/golden', csrfProtection, async (req, res) => {
   try {
@@ -800,7 +829,20 @@ router.post('/golden', csrfProtection, async (req, res) => {
     if (!hasActiveSubscription) {
       return res.status(403).json({
         error: 'Pro subscription required',
-        message: 'Golden Hour generation for any location requires an active Pro subscription.'
+        message: 'An active Pro subscription is required to regenerate this historical Golden Hour calendar.'
+      });
+    }
+
+    const historicalDownload = await db.collection('subscription_downloads').findOne({
+      userId: new ObjectId(req.user._id),
+      product: 'golden_hour',
+      lat: validated.lat,
+      lng: validated.lng
+    });
+    if (!historicalDownload) {
+      return res.status(403).json({
+        error: 'Historical Golden Hour download not found',
+        message: 'New Golden Hour calendars must be created from a supported tide station.'
       });
     }
 
@@ -830,27 +872,8 @@ router.post('/golden', csrfProtection, async (req, res) => {
 
     try {
       await db.collection('subscription_downloads').updateOne(
-        {
-          userId: new ObjectId(req.user._id),
-          product: 'golden_hour',
-          lat: validated.lat,
-          lng: validated.lng
-        },
-        {
-          $set: {
-            locationName: validated.locationName || 'Location',
-            userTimezone: timezone,
-            updatedAt: new Date(),
-            product: 'golden_hour'
-          },
-          $setOnInsert: {
-            createdAt: new Date()
-          },
-          $inc: {
-            downloadCount: 1
-          }
-        },
-        { upsert: true }
+        { _id: historicalDownload._id },
+        { $set: { updatedAt: new Date() }, $inc: { downloadCount: 1 } }
       );
     } catch (historyError) {
       console.error('[downloads] Failed to track Golden Hour subscription download:', historyError);

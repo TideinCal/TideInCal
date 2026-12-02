@@ -2,7 +2,32 @@
 import { describe, it, expect } from 'vitest';
 import { ObjectId } from 'mongodb';
 import { attributionTouchFromQuery, mergeAttributionRecord } from '../../attribution/index.js';
-import { getProCouponSessionOptions, recordCheckoutStarted } from '../checkout.js';
+import { checkoutSchema, getProCouponSessionOptions, recordCheckoutStarted } from '../checkout.js';
+
+describe('Golden Hour checkout station requirement', () => {
+  it('rejects a standalone Golden Hour checkout request', () => {
+    const result = checkoutSchema.safeParse({
+      plan: 'single',
+      goldenOnly: true,
+      goldenLat: 49.28,
+      goldenLng: -123.12,
+      goldenLocationName: 'Vancouver'
+    });
+    expect(result.success).toBe(false);
+  });
+
+  it('accepts a selected-station tide and Golden Hour bundle', () => {
+    const result = checkoutSchema.safeParse({
+      plan: 'single',
+      stationID: '9414290',
+      stationTitle: 'San Francisco',
+      country: 'usa',
+      includeGoldenHour: true
+    });
+    expect(result.success).toBe(true);
+    expect(result.data.includeGoldenHour).toBe(true);
+  });
+});
 
 describe('getProCouponSessionOptions (Pro coupon at checkout)', () => {
   const testCouponId = 'Qs5nl4do';
